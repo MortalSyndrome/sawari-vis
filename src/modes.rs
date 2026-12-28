@@ -280,6 +280,191 @@ fn symmetric_band(i: usize, n_bars: usize, n_lanes: usize, bands: &[f32]) -> f32
 fn crest(color: Rgb, amount: f32) -> Rgb {
     color.lerp(Rgb::new(255, 255, 255), amount)
 }
+/// Center frequency (geometric mean of the band range) for each symmetric lane,
+/// matching the band aggregation used by `symmetric_band`.
+fn lane_center_freqs(lanes: usize, cfg: &Config) -> Vec<f32> {
+    let lanes = lanes.max(1);
+    let band_count = lanes + CENTER_AGG - 1;
+    let nyquist = cfg.audio.sample_rate as f32 / 2.0;
+    let min_f = cfg.dsp.min_freq.max(1.0).min(nyquist / 2.0);
+    let max_f = cfg.dsp.max_freq.min(nyquist).max(min_f * 2.0);
+    let ratio = (max_f / min_f).max(1.0001);
+    let edge = |b: f32| min_f * ratio.powf(b / band_count as f32);
+    (0..lanes)
+        .map(|lane| {
+            let (lo, hi) = if lane == 0 {
+                (min_f, edge(CENTER_AGG as f32))
+            } else {
+                let idx = (CENTER_AGG + lane - 1) as f32;
+                (edge(idx), edge(idx + 1.0))
+            };
+            (lo * hi).sqrt()
+        })
+        .collect()
+}
+
+/// Compact frequency label: `50`, `500`, `1k`, `2k`, ...
+fn format_freq_hz(f: f32) -> String {
+    if f >= 1000.0 {
+        let k = f / 1000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        format!("{f:.0}")
+    }
+}
+
+/// Nice 1-2-5 frequency ticks mapped to the nearest symmetric lane.
+fn freq_ticks(lanes: usize, cfg: &Config) -> Vec<(usize, String)> {
+    if lanes == 0 {
+        return Vec::new();
+    }
+    let centers = lane_center_freqs(lanes, cfg);
+    let nyquist = cfg.audio.sample_rate as f32 / 2.0;
+    let min_f = cfg.dsp.min_freq.max(1.0).min(nyquist / 2.0);
+    let max_f = cfg.dsp.max_freq.min(nyquist).max(min_f * 2.0);
+    // Per lane: (log-distance to lane center, tick frequency).
+    let mut best: Vec<Option<(f32, f32)>> = vec![None; lanes];
+    let mut decade = 10f32.powf(min_f.log10().floor());
+    while decade <= max_f {
+        for mult in [1.0f32, 2.0, 5.0] {
+            let f = mult * decade;
+            if f < min_f || f > max_f {
+                continue;
+            }
+            let Some((lane, &center)) = centers
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (f / a.1).ln().abs().total_cmp(&(f / b.1).ln().abs()))
+            else {
+                continue;
+            };
+            let diff = (f / center).ln().abs();
+            if best[lane].map_or(true, |(d, _)| diff < d) {
+                best[lane] = Some((diff, f));
+            }
+        }
+        decade *= 10.0;
+    }
+    best.into_iter()
+        .enumerate()
+        .filter_map(|(lane, v)| v.map(|(_, f)| (lane, format_freq_hz(f))))
+        .collect()
+}
+
+/// Draw frequency labels along the bottom row, centered under the bars that
+/// represent each frequency (mirrored on both sides, bass in the middle).
+#[allow(clippy::too_many_arguments)]
+fn draw_freq_labels(
+    screen: &mut ScreenBuffer,
+    theme: &Theme,
+    cfg: &Config,
+    n_bars: usize,
+    offset: usize,
+    bar_w: usize,
+    gap: usize,
+    lanes: usize,
+    y: i32,
+) {
+    let width = screen.width;
+    if width == 0 || y < 0 || y as usize >= screen.height {
+        return;
+    }
+    let mut lane_x: Vec<Vec<f32>> = vec![Vec::new(); lanes];
+    for i in 0..n_bars {
+        let lane = symmetric_lane(i, n_bars).min(lanes.saturating_sub(1));
+        let x0 = (offset + i * (bar_w + gap)) as f32;
+        lane_x[lane].push(x0 + (bar_w as f32 - 1.0) / 2.0);
+    }
+    let fg = theme.sample(0.18).scale(0.72);
+    let mut occupied = vec![false; width];
+    // Twice the horizontal midpoint of the bar layout (always an integer).
+    let mid2 = (2 * offset
+        + n_bars.saturating_sub(1) * (bar_w + gap)
+        + (bar_w - 1)) as i32;
+    for (lane, text) in freq_ticks(lanes, cfg) {
+        let chars: Vec<char> = text.chars().collect();
+        let w = chars.len();
+        if w == 0 || w > width {
+            continue;
+        }
+        let xs = &lane_x[lane];
+        if xs.is_empty() {
+            continue;
+        }
+        let w_i = w as i32;
+        let limit = width as i32 - w_i;
+        let mut spans: Vec<i32> = Vec::with_capacity(2);
+        if lane == 0 {
+            // The center lane of an even bar count covers two adjacent bars; label
+            // their midpoint once.
+            let cx = if xs.len() > 1 {
+                xs.iter().sum::<f32>() / xs.len() as f32
+            } else {
+                xs[0]
+            };
+            let start = ((cx - (w_i as f32 - 1.0) / 2.0).round() as i32).clamp(0, limit);
+            spans.push(start);
+        } else if xs.len() == 2 {
+            // Mirror the left label around the bar-layout midpoint so both sides
+            // stay symmetric, shifting the pair inward if it clips an edge.
+            let left_cx = xs[0].min(xs[1]);
+            let mut left = (left_cx - (w_i as f32 - 1.0) / 2.0).floor() as i32;
+            let mut right = mid2 - left - (w_i - 1);
+            if left < 0 {
+                let shift = -left;
+                left = 0;
+                right -= shift;
+            }
+            if right > limit {
+                let shift = right - limit;
+                right = limit;
+                left += shift;
+            }
+            if left < 0 || right < 0 || left > limit || right > limit {
+                continue;
+            }
+            spans.push(left);
+            spans.push(right);
+        } else {
+            for &cx in xs {
+                let start = ((cx - (w_i as f32 - 1.0) / 2.0).round() as i32).clamp(0, limit);
+                spans.push(start);
+            }
+        }
+        spans.sort_unstable();
+        // Keep at least one blank cell between labels and skip the whole tick
+        // (both sides) if either side collides, preserving symmetry.
+        let mut blocked = false;
+        for pair in spans.windows(2) {
+            if pair[1] < pair[0] + w_i + 1 {
+                blocked = true;
+            }
+        }
+        for &s in &spans {
+            let su = s as usize;
+            let eu = su + w;
+            if (su.saturating_sub(1)..=eu.min(width - 1)).any(|idx| occupied[idx]) {
+                blocked = true;
+            }
+        }
+        if blocked {
+            continue;
+        }
+        for &s in &spans {
+            for (dx, ch) in chars.iter().enumerate() {
+                screen.put(s + dx as i32, y, *ch, fg, 0);
+            }
+            let su = s as usize;
+            for idx in su..su + w {
+                occupied[idx] = true;
+            }
+        }
+    }
+}
 
 /// Symmetrical spectrum fountain: smooth gradient columns mirrored left/right around the
 /// center, with bass at the center, treble at the edges, a hot luminous crest on every bar,
@@ -301,9 +486,13 @@ pub fn draw_bars(
     let (n_bars, offset) = bars_layout(width, bar_w, gap);
     let lanes = symmetric_lanes(n_bars);
 
+    // Reserve the bottom row for frequency labels when enabled.
+    let show_labels = cfg.visual.freq_labels && height >= 2 && width >= 12;
+    let chart_h = if show_labels { height - 1 } else { height };
+
     // Soft glowing floor line across the whole width (bars overwrite it where they stand).
     let floor_fg = theme.sample(0.18).scale(0.34);
-    let floor_y = (height - 1) as i32;
+    let floor_y = (chart_h - 1) as i32;
     for x in 0..width {
         screen.put(x as i32, floor_y, '▁', floor_fg, 0);
     }
@@ -314,14 +503,14 @@ pub fn draw_bars(
             continue;
         }
         let x0 = (offset + i * (bar_w + gap)) as i32;
-        let eighths = (value * height as f32 * 8.0).round() as usize;
-        let full = (eighths / 8).min(height);
+        let eighths = (value * chart_h as f32 * 8.0).round() as usize;
+        let full = (eighths / 8).min(chart_h);
         let rem = eighths % 8;
-        let top_full_y = height - full; // topmost full cell (valid when full > 0)
+        let top_full_y = chart_h - full; // topmost full cell (valid when full > 0)
 
         for r in 0..full {
-            let y = (height - 1 - r) as i32;
-            let v = (r as f32 + 0.65) / height as f32;
+            let y = (chart_h - 1 - r) as i32;
+            let v = (r as f32 + 0.65) / chart_h as f32;
             let mut color = theme.color(v, value, grad);
             let is_top = rem == 0 && y as usize == top_full_y;
             let mut attrs = 0;
@@ -333,14 +522,28 @@ pub fn draw_bars(
                 screen.put(x0 + dx as i32, y, '█', color, attrs);
             }
         }
-        if rem > 0 && full < height {
-            let y = (height - 1 - full) as i32;
-            let v = (full as f32 + rem as f32 / 8.0) / height as f32;
+        if rem > 0 && full < chart_h {
+            let y = (chart_h - 1 - full) as i32;
+            let v = (full as f32 + rem as f32 / 8.0) / chart_h as f32;
             let color = crest(theme.color(v, value, grad), 0.48);
             for dx in 0..bar_w {
                 screen.put(x0 + dx as i32, y, BLOCKS[rem], color, ATTR_BOLD);
             }
         }
+    }
+
+    if show_labels {
+        draw_freq_labels(
+            screen,
+            theme,
+            cfg,
+            n_bars,
+            offset,
+            bar_w,
+            gap,
+            lanes,
+            (height - 1) as i32,
+        );
     }
 }
 
@@ -730,5 +933,74 @@ mod tests {
                 symmetric_band(n_bars - 1 - i, n_bars, lanes, &bands)
             );
         }
+    }
+
+    #[test]
+    fn freq_labels_are_symmetric_and_centered_under_bars() {
+        let cfg = test_cfg();
+        let (width, height) = (80usize, 24usize);
+        let mut screen = ScreenBuffer::new(width, height);
+        let (engine, _) = crate::theme::ThemeEngine::build(&cfg, None);
+        let theme = engine.current();
+        let bands = vec![0.25f32; bars_band_count(width, &cfg)];
+        draw_bars(&mut screen, theme, &cfg.gradient, &cfg, &bands);
+
+        let row_y = height - 1;
+        let row: Vec<char> = (0..width)
+            .map(|x| screen.cells[row_y * width + x].ch)
+            .collect();
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        let mut x = 0;
+        while x < width {
+            if row[x] == ' ' {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width && row[x] != ' ' {
+                x += 1;
+            }
+            spans.push((start, x - start, row[start..x].iter().collect()));
+        }
+        let words: Vec<&str> = spans.iter().map(|(_, _, s)| s.as_str()).collect();
+        for required in ["50", "200", "500", "1k", "2k", "5k", "10k"] {
+            assert!(words.contains(&required), "missing {required}: {words:?}");
+        }
+        // Every label has an identical mirror twin at the reflected column,
+        // and the center label sits on the bar layout midpoint.
+        for (start, len, label) in &spans {
+            let mirror = width - start - len;
+            assert!(
+                spans
+                    .iter()
+                    .any(|(s, l, t)| *s == mirror && *l == *len && t == label),
+                "label {label} at {start} has no mirror at {mirror}: {spans:?}"
+            );
+        }
+        let center = &spans.iter().find(|(_, _, t)| t == "50").unwrap().0;
+        assert_eq!(*center, 39);
+
+        let mut cfg_off = cfg.clone();
+        cfg_off.visual.freq_labels = false;
+        screen.clear();
+        draw_bars(&mut screen, theme, &cfg_off.gradient, &cfg_off, &bands);
+        let bottom: String = (0..width)
+            .map(|x| screen.cells[row_y * width + x].ch)
+            .collect();
+        assert!(!bottom.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn single_lane_center_covers_full_frequency_range() {
+        let mut cfg = test_cfg();
+        cfg.visual.bar_width = 16;
+        let (n_bars, _) = bars_layout(12, cfg.visual.bar_width, cfg.visual.bar_gap);
+        assert_eq!((n_bars, symmetric_lanes(n_bars)), (1, 1));
+        let centers = lane_center_freqs(1, &cfg);
+        let expected = (cfg.dsp.min_freq * cfg.dsp.max_freq).sqrt();
+        assert!((centers[0] - expected).abs() < 1.0, "{} vs {expected}", centers[0]);
+        let ticks = freq_ticks(1, &cfg);
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].0, 0);
     }
 }

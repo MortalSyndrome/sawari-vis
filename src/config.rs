@@ -192,6 +192,8 @@ pub struct VisualConfig {
     pub braille_scale: f32,
     /// Spectrogram scroll speed in braille dot-rows per second.
     pub waterfall_speed: f32,
+    /// Show a frequency (Hz) axis under the bars in bars mode.
+    pub freq_labels: bool,
 }
 
 impl Default for VisualConfig {
@@ -201,6 +203,7 @@ impl Default for VisualConfig {
             bar_gap: 1,
             braille_scale: 1.0,
             waterfall_speed: 30.0,
+            freq_labels: true,
         }
     }
 }
@@ -421,6 +424,8 @@ bar_gap = {bar_gap}
 braille_scale = {braille_scale}
 # Spectrogram scroll speed in braille dot-rows per second (waterfall mode).
 waterfall_speed = {waterfall_speed}
+# Show a frequency (Hz) axis under the bars (bars mode).
+freq_labels = {freq_labels}
 
 [gradient]
 # How colors flow: "vertical" | "amplitude" | "blend"
@@ -475,6 +480,7 @@ amplitude_mix = {amplitude_mix}
         bar_gap = d.visual.bar_gap,
         braille_scale = d.visual.braille_scale,
         waterfall_speed = d.visual.waterfall_speed,
+        freq_labels = d.visual.freq_labels,
         gradient_mode = match d.gradient.mode {
             GradientMode::Vertical => "vertical",
             GradientMode::Amplitude => "amplitude",
