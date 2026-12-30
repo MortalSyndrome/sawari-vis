@@ -124,6 +124,7 @@ pub struct AudioConfig {
     pub source: String,
     pub fifo_path: PathBuf,
     pub sample_rate: u32,
+    /// Input channels: 1 = mono (duplicated to L/R), 2 = stereo; extra channels are ignored.
     pub channels: u16,
     #[serde(rename = "format")]
     pub sample_format: SampleFormat,
@@ -192,6 +193,8 @@ pub struct VisualConfig {
     pub braille_scale: f32,
     /// Spectrogram scroll speed in braille dot-rows per second.
     pub waterfall_speed: f32,
+    /// Show a frequency (Hz) axis under the bars in bars mode.
+    pub freq_labels: bool,
 }
 
 impl Default for VisualConfig {
@@ -201,6 +204,7 @@ impl Default for VisualConfig {
             bar_gap: 1,
             braille_scale: 1.0,
             waterfall_speed: 30.0,
+            freq_labels: true,
         }
     }
 }
@@ -291,7 +295,9 @@ impl Config {
         self.gradient.amplitude_mix = self.gradient.amplitude_mix.clamp(0.0, 1.0);
         // Remove incomplete custom themes rather than panicking later.
         self.themes.retain(|name, theme| {
-            !name.trim().is_empty() && !theme.stops.is_empty() && theme.stops.iter().all(|s| !s.trim().is_empty())
+            !name.trim().is_empty()
+                && !theme.stops.is_empty()
+                && theme.stops.iter().all(|s| !s.trim().is_empty())
         });
     }
 }
@@ -327,8 +333,8 @@ pub fn load_or_create(path: &Path) -> Result<(Config, bool)> {
 
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
-    let mut config: Config = toml::from_str(&text)
-        .with_context(|| format!("parsing config file {}", path.display()))?;
+    let mut config: Config =
+        toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))?;
     config.sanitize();
     Ok((config, created))
 }
@@ -337,8 +343,8 @@ pub fn load_or_create(path: &Path) -> Result<(Config, bool)> {
 pub fn load_existing(path: &Path) -> Result<Config> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
-    let mut config: Config = toml::from_str(&text)
-        .with_context(|| format!("parsing config file {}", path.display()))?;
+    let mut config: Config =
+        toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))?;
     config.sanitize();
     Ok(config)
 }
@@ -381,7 +387,9 @@ source = "{source}"
 # Send raw PCM, e.g.:  ffmpeg -i song.mp3 -f s16le -ac 2 -ar 48000 - | \
 #                      tee /tmp/sawari.fifo > /dev/null
 fifo_path = "{fifo_path}"
-# Format of raw PCM read from the FIFO/stdin (Pulse capture always adapts).
+# Format of raw PCM read from the FIFO/stdin (Pulse capture adapts mono/stereo).
+# Mono input is duplicated to both sides; 2 channels keep left/right separate;
+# extra channels beyond the first two are ignored.
 sample_rate = {sample_rate}
 channels = {channels}
 # Sample format: "s16le" | "s32le" | "f32le"
@@ -421,6 +429,8 @@ bar_gap = {bar_gap}
 braille_scale = {braille_scale}
 # Spectrogram scroll speed in braille dot-rows per second (waterfall mode).
 waterfall_speed = {waterfall_speed}
+# Show a frequency (Hz) axis under the bars (bars mode).
+freq_labels = {freq_labels}
 
 [gradient]
 # How colors flow: "vertical" | "amplitude" | "blend"
@@ -475,6 +485,7 @@ amplitude_mix = {amplitude_mix}
         bar_gap = d.visual.bar_gap,
         braille_scale = d.visual.braille_scale,
         waterfall_speed = d.visual.waterfall_speed,
+        freq_labels = d.visual.freq_labels,
         gradient_mode = match d.gradient.mode {
             GradientMode::Vertical => "vertical",
             GradientMode::Amplitude => "amplitude",
@@ -504,12 +515,17 @@ impl ConfigWatcher {
 
         // If the config file is a symlink (e.g. managed by GNU Stow), edits land on the
         // target file, so its directory has to be watched as well.
-        let target = fs::canonicalize(path)
-            .ok()
-            .filter(|t| fs::canonicalize(&parent).map(|p| parent_of(t) != p).unwrap_or(true));
+        let target = fs::canonicalize(path).ok().filter(|t| {
+            fs::canonicalize(&parent)
+                .map(|p| parent_of(t) != p)
+                .unwrap_or(true)
+        });
 
-        let mut file_names: Vec<std::ffi::OsString> =
-            path.file_name().map(|n| n.to_os_string()).into_iter().collect();
+        let mut file_names: Vec<std::ffi::OsString> = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .into_iter()
+            .collect();
         if let Some(name) = target.as_ref().and_then(|t| t.file_name()) {
             file_names.push(name.to_os_string());
         }

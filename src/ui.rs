@@ -40,8 +40,8 @@ impl TerminalSession {
         enable_raw_mode().context("enabling raw terminal mode")?;
         let mut out = io::stdout();
         // Alternate screen, hide cursor, disable line wrap, clear screen.
-        if let Err(err) = write!(out, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[H")
-            .and_then(|_| out.flush())
+        if let Err(err) =
+            write!(out, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[H").and_then(|_| out.flush())
         {
             let _ = disable_raw_mode();
             return Err(err).context("initializing terminal");
@@ -59,7 +59,9 @@ impl TerminalSession {
 
     fn restore(&mut self) {
         // Reset SGR, re-enable wrap, show cursor, leave alternate screen.
-        let _ = self.stdout.write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
+        let _ = self
+            .stdout
+            .write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
         let _ = self.stdout.flush();
         let _ = disable_raw_mode();
     }
@@ -185,7 +187,9 @@ fn detect_truecolor() -> bool {
             return true;
         }
     }
-    let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     !(term == "dumb" || term == "linux" || term == "screen" || term.starts_with("vt"))
 }
 
@@ -200,6 +204,7 @@ struct App {
     watcher: Option<ConfigWatcher>,
     capture: AudioCapture,
     analyzer: SpectrumAnalyzer,
+    analyzer_right: SpectrumAnalyzer,
     themes: ThemeEngine,
     mode: Mode,
     paused: bool,
@@ -228,6 +233,7 @@ impl App {
         watcher: Option<ConfigWatcher>,
         capture: AudioCapture,
         analyzer: SpectrumAnalyzer,
+        analyzer_right: SpectrumAnalyzer,
         themes: ThemeEngine,
         notice: Option<String>,
         created: bool,
@@ -243,6 +249,7 @@ impl App {
             watcher,
             capture,
             analyzer,
+            analyzer_right,
             themes,
             mode,
             paused: false,
@@ -296,9 +303,7 @@ impl App {
 
     fn current_band_count(&self) -> usize {
         match self.mode {
-            Mode::Bars | Mode::Mirror => {
-                modes::bars_band_count(self.width, &self.cfg).max(1)
-            }
+            Mode::Bars | Mode::Mirror => modes::bars_band_count(self.width, &self.cfg).max(1),
             Mode::Braille => 1,
             Mode::Radial => 128,
             Mode::Waterfall => (self.width * 2).max(1),
@@ -311,9 +316,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.quit = true
-            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
             KeyCode::Esc => {
                 if self.show_help {
                     self.show_help = false;
@@ -411,6 +414,11 @@ impl App {
                                     new_cfg.dsp.fft_size,
                                     new_cfg.dsp.a_weighting,
                                 );
+                                self.analyzer_right = SpectrumAnalyzer::new(
+                                    new_cfg.audio.sample_rate,
+                                    new_cfg.dsp.fft_size,
+                                    new_cfg.dsp.a_weighting,
+                                );
                                 self.waterfall_history.clear();
                                 self.waterfall_acc = 0.0;
                                 analyzer_rebuilt = true;
@@ -424,6 +432,11 @@ impl App {
                 }
                 if !analyzer_rebuilt && new_cfg.dsp.fft_size != old_fft {
                     self.analyzer = SpectrumAnalyzer::new(
+                        new_cfg.audio.sample_rate,
+                        new_cfg.dsp.fft_size,
+                        new_cfg.dsp.a_weighting,
+                    );
+                    self.analyzer_right = SpectrumAnalyzer::new(
                         new_cfg.audio.sample_rate,
                         new_cfg.dsp.fft_size,
                         new_cfg.dsp.a_weighting,
@@ -484,8 +497,13 @@ impl App {
             // Drain incoming audio so unpausing resumes live without a backlog.
             loop {
                 self.drain_scratch.clear();
-                let n = self.capture.ring.pop_into(&mut self.drain_scratch, 32768);
-                if n < 32768 {
+                let n_left = self.capture.ring.pop_into(&mut self.drain_scratch, 32768);
+                self.drain_scratch.clear();
+                let n_right = self
+                    .capture
+                    .ring_right
+                    .pop_into(&mut self.drain_scratch, 32768);
+                if n_left < 32768 && n_right < 32768 {
                     break;
                 }
             }
@@ -493,8 +511,12 @@ impl App {
         }
 
         let band_count = self.current_band_count();
-        let new_samples = self.analyzer.ingest(&self.capture.ring, 32768);
-        self.analyzer.process(dt, band_count, &self.cfg.dsp, new_samples);
+        let new_left = self.analyzer.ingest(&self.capture.ring, 32768);
+        let new_right = self.analyzer_right.ingest(&self.capture.ring_right, 32768);
+        self.analyzer
+            .process(dt, band_count, &self.cfg.dsp, new_left);
+        self.analyzer_right
+            .process(dt, band_count, &self.cfg.dsp, new_right);
 
         if self.mode == Mode::Waterfall {
             let dots_w = self.width * 2;
@@ -509,7 +531,14 @@ impl App {
             while self.waterfall_acc >= 1.0 && pushed < 4 {
                 self.waterfall_acc -= 1.0;
                 if dots_w > 0 {
-                    self.waterfall_history.push_back(self.analyzer.bands().to_vec());
+                    let combined: Vec<f32> = self
+                        .analyzer
+                        .bands()
+                        .iter()
+                        .zip(self.analyzer_right.bands().iter())
+                        .map(|(&left, &right)| left.max(right))
+                        .collect();
+                    self.waterfall_history.push_back(combined);
                     while self.waterfall_history.len() > max_rows {
                         self.waterfall_history.pop_front();
                     }
@@ -532,16 +561,37 @@ impl App {
             let grad = &cfg.gradient;
             let theme = self.themes.current();
             match self.mode {
-                Mode::Bars => {
-                    modes::draw_bars(screen, theme, grad, cfg, self.analyzer.bands())
-                }
-                Mode::Mirror => {
-                    modes::draw_mirror(screen, theme, grad, cfg, self.analyzer.bands())
-                }
-                Mode::Braille => {
-                    modes::draw_braille(screen, theme, grad, cfg, &mut self.analyzer)
-                }
-                Mode::Radial => modes::draw_radial(screen, theme, grad, self.analyzer.bands()),
+                Mode::Bars => modes::draw_bars(
+                    screen,
+                    theme,
+                    grad,
+                    cfg,
+                    self.analyzer.bands(),
+                    self.analyzer_right.bands(),
+                ),
+                Mode::Mirror => modes::draw_mirror(
+                    screen,
+                    theme,
+                    grad,
+                    cfg,
+                    self.analyzer.bands(),
+                    self.analyzer_right.bands(),
+                ),
+                Mode::Braille => modes::draw_braille(
+                    screen,
+                    theme,
+                    grad,
+                    cfg,
+                    &mut self.analyzer,
+                    &mut self.analyzer_right,
+                ),
+                Mode::Radial => modes::draw_radial(
+                    screen,
+                    theme,
+                    grad,
+                    self.analyzer.bands(),
+                    self.analyzer_right.bands(),
+                ),
                 Mode::Waterfall => {
                     modes::draw_waterfall(screen, theme, grad, &self.waterfall_history)
                 }
@@ -754,14 +804,7 @@ fn draw_help(screen: &mut ScreenBuffer, theme: &Theme) {
             ('─', '─')
         };
         screen.put_bg(x0 + ci, y0, top_ch, border, Some(bg), 0);
-        screen.put_bg(
-            x0 + ci,
-            y0 + box_h as i32 - 1,
-            bot_ch,
-            border,
-            Some(bg),
-            0,
-        );
+        screen.put_bg(x0 + ci, y0 + box_h as i32 - 1, bot_ch, border, Some(bg), 0);
     }
     for row in 1..box_h - 1 {
         screen.put_bg(x0, y0 + row as i32, '│', border, Some(bg), 0);
@@ -835,11 +878,10 @@ fn process_events(
 pub fn run(cfg: Config, config_path: PathBuf, cli: Cli, created: bool) -> Result<()> {
     let truecolor = detect_truecolor();
     let capture = audio::start(&cfg.audio).context("starting audio capture")?;
-    let analyzer = SpectrumAnalyzer::new(
-        cfg.audio.sample_rate,
-        cfg.dsp.fft_size,
-        cfg.dsp.a_weighting,
-    );
+    let analyzer =
+        SpectrumAnalyzer::new(cfg.audio.sample_rate, cfg.dsp.fft_size, cfg.dsp.a_weighting);
+    let analyzer_right =
+        SpectrumAnalyzer::new(cfg.audio.sample_rate, cfg.dsp.fft_size, cfg.dsp.a_weighting);
     let (themes, theme_notice) = ThemeEngine::build(&cfg, None);
     let mut startup_notice = theme_notice;
     let watcher = match ConfigWatcher::new(&config_path) {
@@ -882,6 +924,7 @@ pub fn run(cfg: Config, config_path: PathBuf, cli: Cli, created: bool) -> Result
         watcher,
         capture,
         analyzer,
+        analyzer_right,
         themes,
         startup_notice,
         created,
