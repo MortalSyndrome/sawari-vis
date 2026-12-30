@@ -1,8 +1,8 @@
 //! Audio capture backends: PulseAudio/PipeWire monitor sources, FIFO and stdin.
 //!
-//! Captured audio is converted to mono `f32` samples in the range roughly [-1, 1] and
-//! written into a lock-free single-producer/single-consumer ring buffer that the UI/DSP
-//! thread drains every frame.
+//! Captured audio is split into left/right `f32` samples in the range roughly [-1, 1]
+//! and written into lock-free single-producer/single-consumer ring buffers that the
+//! UI/DSP thread drains every frame. Mono sources are duplicated to both channels.
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -96,7 +96,10 @@ impl RingBuffer {
 
 /// Handle to a running audio capture backend.
 pub struct AudioCapture {
+    /// Left channel (also the only channel for mono sources).
     pub ring: Arc<RingBuffer>,
+    /// Right channel; duplicates `ring` for mono sources.
+    pub ring_right: Arc<RingBuffer>,
     /// "pulse", "fifo" or "stdin".
     pub backend: &'static str,
     /// Human-readable capture source (device name or path).
@@ -121,13 +124,12 @@ pub fn start(cfg: &AudioConfig) -> Result<AudioCapture> {
         AudioBackend::Auto => match start_pulse(cfg, None) {
             Ok(capture) => Ok(capture),
             Err(err) => {
-                let notice = format!("PulseAudio/PipeWire unavailable ({err}); using FIFO fallback");
+                let notice =
+                    format!("PulseAudio/PipeWire unavailable ({err}); using FIFO fallback");
                 // If the FIFO itself cannot be created, surface that error instead.
                 match start_fifo(cfg, Some(notice)) {
                     Ok(capture) => Ok(capture),
-                    Err(fifo_err) => Err(anyhow!(
-                        "{err}; FIFO fallback also failed: {fifo_err}"
-                    )),
+                    Err(fifo_err) => Err(anyhow!("{err}; FIFO fallback also failed: {fifo_err}")),
                 }
             }
         },
@@ -173,7 +175,8 @@ struct ServerSummary {
 }
 
 fn connect_context() -> Result<(Mainloop, PulseContext)> {
-    let mut mainloop = Mainloop::new().ok_or_else(|| anyhow!("failed to create PulseAudio mainloop"))?;
+    let mut mainloop =
+        Mainloop::new().ok_or_else(|| anyhow!("failed to create PulseAudio mainloop"))?;
     let mut context = PulseContext::new(&mainloop, "sawari")
         .ok_or_else(|| anyhow!("failed to create PulseAudio context"))?;
     context
@@ -253,7 +256,11 @@ fn query_server_info(mainloop: &mut Mainloop, context: &PulseContext) -> Result<
     Ok(summary)
 }
 
-fn query_sink_monitor(mainloop: &mut Mainloop, context: &PulseContext, sink_name: &str) -> Option<String> {
+fn query_sink_monitor(
+    mainloop: &mut Mainloop,
+    context: &PulseContext,
+    sink_name: &str,
+) -> Option<String> {
     let shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let done = Arc::new(AtomicBool::new(false));
     let shared_cb = Arc::clone(&shared);
@@ -300,7 +307,11 @@ fn query_source_description(
 }
 
 /// Resolve the configured source name to a concrete PulseAudio/PipeWire source.
-fn resolve_source(mainloop: &mut Mainloop, context: &PulseContext, preferred: &str) -> Result<String> {
+fn resolve_source(
+    mainloop: &mut Mainloop,
+    context: &PulseContext,
+    preferred: &str,
+) -> Result<String> {
     if !preferred.eq_ignore_ascii_case("auto") {
         return Ok(preferred.to_string());
     }
@@ -317,16 +328,21 @@ fn resolve_source(mainloop: &mut Mainloop, context: &PulseContext, preferred: &s
     Ok("@DEFAULT_MONITOR@".to_string())
 }
 
+fn target_channels(cfg: &AudioConfig) -> u8 {
+    cfg.channels.clamp(1, 2) as u8
+}
+
 fn setup_pulse_stream(cfg: &AudioConfig) -> Result<(Mainloop, PulseContext, Stream, String)> {
     let (mut mainloop, mut context) = connect_context()?;
     let source = resolve_source(&mut mainloop, &context, &cfg.source)?;
 
-    // Request mono float32 capture. The sound server downmixes the monitor source
-    // (usually stereo) to mono for us, so any channel count works transparently.
+    // Request float32 capture in mono or stereo; channels=2 keeps the monitor's left
+    // and right channels separate for the stereo visualizers.
+    let capture_channels = target_channels(cfg);
     let spec = Spec {
         format: Format::F32le,
         rate: cfg.sample_rate,
-        channels: 1,
+        channels: capture_channels,
     };
     if !spec.is_valid() {
         bail!("invalid PulseAudio sample spec");
@@ -337,7 +353,8 @@ fn setup_pulse_stream(cfg: &AudioConfig) -> Result<(Mainloop, PulseContext, Stre
 
     // Request a small fragment for responsive visuals; the server may adjust it.
     let frag_ms = (cfg.buffer_ms / 4).clamp(10, 40);
-    let fragsize = ((cfg.sample_rate as u64 * 4 * frag_ms as u64) / 1000).max(960) as u32;
+    let fragsize = ((cfg.sample_rate as u64 * 4 * capture_channels as u64 * frag_ms as u64) / 1000)
+        .max(960) as u32;
     let attr = BufferAttr {
         maxlength: u32::MAX,
         tlength: u32::MAX,
@@ -348,11 +365,9 @@ fn setup_pulse_stream(cfg: &AudioConfig) -> Result<(Mainloop, PulseContext, Stre
 
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut actual_source = source.clone();
-    if let Err(err) = stream.connect_record(
-        Some(&source),
-        Some(&attr),
-        StreamFlagSet::ADJUST_LATENCY,
-    ) {
+    if let Err(err) =
+        stream.connect_record(Some(&source), Some(&attr), StreamFlagSet::ADJUST_LATENCY)
+    {
         // If auto picked a bad source, try the server default monitor alias as a courtesy.
         if cfg.source.eq_ignore_ascii_case("auto")
             && source != "@DEFAULT_MONITOR@"
@@ -399,10 +414,12 @@ fn setup_pulse_stream(cfg: &AudioConfig) -> Result<(Mainloop, PulseContext, Stre
 
 fn start_pulse(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture> {
     let ring = RingBuffer::new(1 << 18);
+    let ring_right = RingBuffer::new(1 << 18);
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<Result<String>>(1);
 
     let ring_cb = Arc::clone(&ring);
+    let ring_right_cb = Arc::clone(&ring_right);
     let stop_cb = Arc::clone(&stop);
     let cfg_cb = cfg.clone();
 
@@ -423,7 +440,10 @@ fn start_pulse(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture
                 return;
             }
 
-            let mut f32_buf: Vec<f32> = Vec::with_capacity(8192);
+            let capture_channels = target_channels(&cfg_cb) as usize;
+            let frame_bytes = 4 * capture_channels;
+            let mut left_buf: Vec<f32> = Vec::with_capacity(8192);
+            let mut right_buf: Vec<f32> = Vec::with_capacity(8192);
 
             'outer: while !stop_cb.load(Ordering::Relaxed) {
                 match mainloop.iterate(true) {
@@ -439,13 +459,30 @@ fn start_pulse(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture
                 loop {
                     match stream.peek() {
                         Ok(PeekResult::Data(bytes)) => {
-                            f32_buf.clear();
-                            for chunk in bytes.chunks_exact(4) {
-                                f32_buf.push(f32::from_le_bytes([
-                                    chunk[0], chunk[1], chunk[2], chunk[3],
-                                ]));
+                            left_buf.clear();
+                            right_buf.clear();
+                            for frame in bytes.chunks_exact(frame_bytes) {
+                                if capture_channels == 1 {
+                                    let sample = f32::from_le_bytes([
+                                        frame[0], frame[1], frame[2], frame[3],
+                                    ]);
+                                    left_buf.push(sample);
+                                    right_buf.push(sample);
+                                } else {
+                                    let left = f32::from_le_bytes([
+                                        frame[0], frame[1], frame[2], frame[3],
+                                    ]);
+                                    let right = f32::from_le_bytes([
+                                        frame[4], frame[5], frame[6], frame[7],
+                                    ]);
+                                    left_buf.push(left);
+                                    right_buf.push(right);
+                                }
                             }
-                            ring_cb.push_slice(&f32_buf);
+                            if !left_buf.is_empty() {
+                                ring_cb.push_slice(&left_buf);
+                                ring_right_cb.push_slice(&right_buf);
+                            }
                             if stream.discard().is_err() {
                                 break 'outer;
                             }
@@ -473,6 +510,7 @@ fn start_pulse(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture
     match rx.recv_timeout(Duration::from_secs(4)) {
         Ok(Ok(description)) => Ok(AudioCapture {
             ring,
+            ring_right,
             backend: "pulse",
             description,
             notice,
@@ -493,22 +531,28 @@ pub fn list_pulse_devices() -> Result<PulseDevices> {
     {
         let shared = Arc::clone(&sink_shared);
         let done = Arc::clone(&sink_done);
-        let _op = context.introspect().get_sink_info_list(move |res| match res {
-            ListResult::Item(sink) => {
-                if let Ok(mut guard) = shared.lock() {
-                    guard.push(PulseSink {
-                        name: sink.name.as_ref().map(|s| s.to_string()).unwrap_or_default(),
-                        description: sink
-                            .description
-                            .as_ref()
-                            .map(|s| s.to_string())
-                            .unwrap_or_default(),
-                        monitor: sink.monitor_source_name.as_ref().map(|s| s.to_string()),
-                    });
+        let _op = context
+            .introspect()
+            .get_sink_info_list(move |res| match res {
+                ListResult::Item(sink) => {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.push(PulseSink {
+                            name: sink
+                                .name
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                            description: sink
+                                .description
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                            monitor: sink.monitor_source_name.as_ref().map(|s| s.to_string()),
+                        });
+                    }
                 }
-            }
-            ListResult::End | ListResult::Error => done.store(true, Ordering::Release),
-        });
+                ListResult::End | ListResult::Error => done.store(true, Ordering::Release),
+            });
         let _ = wait_done(&mut mainloop, &sink_done, Duration::from_millis(2000));
     }
 
@@ -517,27 +561,39 @@ pub fn list_pulse_devices() -> Result<PulseDevices> {
     {
         let shared = Arc::clone(&source_shared);
         let done = Arc::clone(&source_done);
-        let _op = context.introspect().get_source_info_list(move |res| match res {
-            ListResult::Item(source) => {
-                if let Ok(mut guard) = shared.lock() {
-                    guard.push(PulseSource {
-                        name: source.name.as_ref().map(|s| s.to_string()).unwrap_or_default(),
-                        description: source
-                            .description
-                            .as_ref()
-                            .map(|s| s.to_string())
-                            .unwrap_or_default(),
-                        is_monitor: source.monitor_of_sink_name.is_some(),
-                    });
+        let _op = context
+            .introspect()
+            .get_source_info_list(move |res| match res {
+                ListResult::Item(source) => {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.push(PulseSource {
+                            name: source
+                                .name
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                            description: source
+                                .description
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                            is_monitor: source.monitor_of_sink_name.is_some(),
+                        });
+                    }
                 }
-            }
-            ListResult::End | ListResult::Error => done.store(true, Ordering::Release),
-        });
+                ListResult::End | ListResult::Error => done.store(true, Ordering::Release),
+            });
         let _ = wait_done(&mut mainloop, &source_done, Duration::from_millis(2000));
     }
 
-    let sinks = sink_shared.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
-    let sources = source_shared.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    let sinks = sink_shared
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let sources = source_shared
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
     let server = if info.server_version.is_empty() {
         info.server_name
     } else {
@@ -602,7 +658,9 @@ fn start_fifo(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture>
         .with_context(|| format!("opening FIFO {}", path.display()))?;
 
     let ring = RingBuffer::new(1 << 18);
+    let ring_right = RingBuffer::new(1 << 18);
     let ring_cb = Arc::clone(&ring);
+    let ring_right_cb = Arc::clone(&ring_right);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_cb = Arc::clone(&stop);
     let format = cfg.sample_format;
@@ -614,7 +672,8 @@ fn start_fifo(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture>
             let mut file = file;
             let mut reader = PcmReader::new(format, channels);
             let mut buf = [0u8; 16384];
-            let mut out: Vec<f32> = Vec::with_capacity(8192);
+            let mut out_left: Vec<f32> = Vec::with_capacity(8192);
+            let mut out_right: Vec<f32> = Vec::with_capacity(8192);
             while !stop_cb.load(Ordering::Relaxed) {
                 match file.read(&mut buf) {
                     Ok(0) => {
@@ -622,10 +681,12 @@ fn start_fifo(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture>
                         thread::sleep(Duration::from_millis(4));
                     }
                     Ok(n) => {
-                        out.clear();
-                        reader.push_bytes(&buf[..n], &mut out);
-                        if !out.is_empty() {
-                            ring_cb.push_slice(&out);
+                        out_left.clear();
+                        out_right.clear();
+                        reader.push_bytes(&buf[..n], &mut out_left, &mut out_right);
+                        if !out_left.is_empty() {
+                            ring_cb.push_slice(&out_left);
+                            ring_right_cb.push_slice(&out_right);
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -640,6 +701,7 @@ fn start_fifo(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture>
 
     Ok(AudioCapture {
         ring,
+        ring_right,
         backend: "fifo",
         description: path.display().to_string(),
         notice,
@@ -649,7 +711,9 @@ fn start_fifo(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture>
 
 fn start_stdin(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture> {
     let ring = RingBuffer::new(1 << 18);
+    let ring_right = RingBuffer::new(1 << 18);
     let ring_cb = Arc::clone(&ring);
+    let ring_right_cb = Arc::clone(&ring_right);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_cb = Arc::clone(&stop);
     let format = cfg.sample_format;
@@ -662,15 +726,18 @@ fn start_stdin(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture
             let mut handle = stdin.lock();
             let mut reader = PcmReader::new(format, channels);
             let mut buf = [0u8; 16384];
-            let mut out: Vec<f32> = Vec::with_capacity(8192);
+            let mut out_left: Vec<f32> = Vec::with_capacity(8192);
+            let mut out_right: Vec<f32> = Vec::with_capacity(8192);
             while !stop_cb.load(Ordering::Relaxed) {
                 match handle.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        out.clear();
-                        reader.push_bytes(&buf[..n], &mut out);
-                        if !out.is_empty() {
-                            ring_cb.push_slice(&out);
+                        out_left.clear();
+                        out_right.clear();
+                        reader.push_bytes(&buf[..n], &mut out_left, &mut out_right);
+                        if !out_left.is_empty() {
+                            ring_cb.push_slice(&out_left);
+                            ring_right_cb.push_slice(&out_right);
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -682,6 +749,7 @@ fn start_stdin(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture
 
     Ok(AudioCapture {
         ring,
+        ring_right,
         backend: "stdin",
         description: "stdin raw PCM".to_string(),
         notice,
@@ -689,7 +757,8 @@ fn start_stdin(cfg: &AudioConfig, notice: Option<String>) -> Result<AudioCapture
     })
 }
 
-/// Incremental raw PCM -> mono f32 decoder with carry-over across read boundaries.
+/// Incremental raw PCM -> stereo (left/right) f32 decoder with carry-over across read
+/// boundaries. Mono input is duplicated to both channels; extra channels are ignored.
 struct PcmReader {
     format: SampleFormat,
     channels: usize,
@@ -705,7 +774,7 @@ impl PcmReader {
         }
     }
 
-    fn push_bytes(&mut self, bytes: &[u8], out: &mut Vec<f32>) {
+    fn push_bytes(&mut self, bytes: &[u8], out_left: &mut Vec<f32>, out_right: &mut Vec<f32>) {
         self.pending.extend_from_slice(bytes);
         let bps = self.format.bytes_per_sample();
         let frame_bytes = bps * self.channels;
@@ -714,8 +783,9 @@ impl PcmReader {
             return;
         }
         for frame in self.pending[..complete].chunks_exact(frame_bytes) {
-            let mut sum = 0.0f32;
-            for sample in frame.chunks_exact(bps) {
+            let mut left = 0.0f32;
+            let mut right = 0.0f32;
+            for (channel, sample) in frame.chunks_exact(bps).enumerate() {
                 let value = match self.format {
                     SampleFormat::S16le => {
                         i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0
@@ -728,10 +798,71 @@ impl PcmReader {
                         f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]])
                     }
                 };
-                sum += if value.is_finite() { value } else { 0.0 };
+                let value = if value.is_finite() { value } else { 0.0 };
+                match channel {
+                    0 => left = value,
+                    1 => right = value,
+                    _ => {}
+                }
             }
-            out.push(sum / self.channels as f32);
+            if self.channels == 1 {
+                right = left;
+            }
+            out_left.push(left);
+            out_right.push(right);
         }
         self.pending.drain(..complete);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stereo_s16(frames: &[(i16, i16)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &(left, right) in frames {
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn pcm_reader_keeps_stereo_channels_separate() {
+        let frames = [
+            (1000i16, -1000i16),
+            (2000, 3000),
+            (-4000, 5000),
+            (6000, -7000),
+        ];
+        let bytes = stereo_s16(&frames);
+        let mut reader = PcmReader::new(SampleFormat::S16le, 2);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        // Feed across a partial-frame boundary.
+        reader.push_bytes(&bytes[..7], &mut left, &mut right);
+        reader.push_bytes(&bytes[7..], &mut left, &mut right);
+        assert_eq!(left.len(), frames.len());
+        assert_eq!(right.len(), frames.len());
+        for (i, &(l, r)) in frames.iter().enumerate() {
+            assert!((left[i] - l as f32 / 32768.0).abs() < 1e-6);
+            assert!((right[i] - r as f32 / 32768.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn pcm_reader_duplicates_mono_to_both_channels() {
+        let samples = [1000i16, -2000, 3000];
+        let mut bytes = Vec::new();
+        for &s in &samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut reader = PcmReader::new(SampleFormat::S16le, 1);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        reader.push_bytes(&bytes, &mut left, &mut right);
+        assert_eq!(left, right);
+        assert_eq!(left.len(), samples.len());
     }
 }

@@ -6,7 +6,7 @@ PipeWire monitor sources, or reads raw PCM from a FIFO / stdin.
 
 ## Features
 
-- **5 live-switchable visual modes** (`m` / `Tab`): `bars` (bilateral symmetric spectrum fountain with luminous crests and a glowing floor), `braille`, `mirror` (fully symmetric spectrum eye mirrored left/right and up/down around a glowing horizon), `radial`, `waterfall`
+- **5 live-switchable visual modes** (`m` / `Tab`): `bars` (bilateral spectrum fountain with luminous crests and a glowing floor; left/right halves follow left/right audio channels), `braille` (stereo oscilloscope split top/bottom), `mirror` (spectrum eye mirrored around a glowing horizon, left/right channels separate), `radial`, `waterfall`
 - **24-bit TrueColor multi-stop gradient engine** with vertical, amplitude, and blended gradients
   - Built-in themes: `tokyo-night`, `cyberpunk`, `crimson`, `monochrome`, `gruvbox`, `matrix`
   - Custom hex-array themes in `config.toml` (`[themes.<name>]`)
@@ -15,7 +15,7 @@ PipeWire monitor sources, or reads raw PCM from a FIFO / stdin.
 - **DSP**: `rustfft` + Hann windowing, logarithmic binning (20 Hz – 20 kHz), A-weighting,
   automatic gain control (AGC), smooth gravity / peak-hold physics
 - **Audio backends**: PulseAudio/PipeWire monitor capture (`libpulse-binding`), raw PCM FIFO, stdin
-  (16-bit LE, 32-bit LE, or f32 LE; mono or stereo downmix)
+  (16-bit LE, 32-bit LE, or f32 LE; stereo channels preserved, mono duplicated to both sides)
 - **Hot-reloading config** at `~/.config/sawari/config.toml` (auto-generated with comments)
 - **Flicker-free diff renderer** with double buffering and synchronized output (`?2026`),
   alternate screen, resize handling, and guaranteed terminal restoration (including panics / signals)
